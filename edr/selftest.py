@@ -24,6 +24,28 @@ CHILD_POSIX = (
     "m=mmap.mmap(-1,8192,prot=mmap.PROT_READ|mmap.PROT_WRITE|mmap.PROT_EXEC);"
     f"m.write({MARKER!r});print('ready',os.getpid(),flush=True);time.sleep(120)"
 )
+# Apple Silicon refuses a plain RWX page, so ask for a JIT mapping. If the interpreter may not have one
+# either, fall back to a data page and say so ("nowx"): the checks that need the RWX page are skipped.
+CHILD_MACOS = f"""
+import ctypes, os, time
+libc = ctypes.CDLL(None)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+PRIVATE, ANON, JIT = 0x2, 0x1000, 0x800
+FAILED = 2**64 - 1
+p = libc.mmap(None, 8192, 7, PRIVATE | ANON | JIT, -1, 0)
+rwx = p not in (None, FAILED)
+if not rwx:
+    p = libc.mmap(None, 8192, 3, PRIVATE | ANON, -1, 0)
+guard = rwx and hasattr(libc, 'pthread_jit_write_protect_np')
+if guard:
+    libc.pthread_jit_write_protect_np(0)
+ctypes.memmove(p, {MARKER!r}, {len(MARKER)})
+if guard:
+    libc.pthread_jit_write_protect_np(1)
+print('ready', os.getpid(), '' if rwx else 'nowx', flush=True)
+time.sleep(120)
+"""
 CHILD_WINDOWS = (
     "import ctypes,os,time;k=ctypes.windll.kernel32;"
     "k.VirtualAlloc.restype=ctypes.c_void_p;"
@@ -60,11 +82,12 @@ def main() -> int:
         # in a Windows venv python.exe is a stub that starts the real interpreter as a child, so
     # start the base interpreter directly and use the PID the fixture reports
     exe = getattr(sys, "_base_executable", None) or sys.executable if sys.platform == "win32" else sys.executable
-    child = subprocess.Popen([exe, "-c", CHILD_WINDOWS if sys.platform == "win32" else CHILD_POSIX],
-                             stdout=subprocess.PIPE, text=True)
+    script = CHILD_WINDOWS if sys.platform == "win32" else CHILD_MACOS if sys.platform == "darwin" else CHILD_POSIX
+    child = subprocess.Popen([exe, "-c", script], stdout=subprocess.PIPE, text=True)
     try:
         parts = child.stdout.readline().split()
-        ready = parts[:1] == ["ready"] and len(parts) == 2 and parts[1].isdigit()
+        ready = parts[:1] == ["ready"] and len(parts) in (2, 3) and parts[1].isdigit()
+        no_rwx = ready and parts[2:] == ["nowx"]    # the OS would not give the fixture an RWX page
         fixture = int(parts[1]) if ready else child.pid
         check("Fixture process started", ready, f"PID {fixture}")
         if not ready:
@@ -76,9 +99,13 @@ def main() -> int:
             s = analysis["summary"]
             check("Memory map readable", s["total_regions"] > 0, f"{s['total_regions']} regions")
             rwx = [r for r in analysis["regions"] if r["rwx"]]
-            check("RWX region detected", bool(rwx), f"{s['rwx_regions']} RWX, {s['unbacked_exec']} unbacked executable")
-            check("Region bytes sampled (entropy)", bool(rwx) and rwx[0]["entropy"] is not None,
-                  f"entropy {rwx[0]['entropy']}" if rwx else "")
+            if no_rwx:
+                check("RWX region detected", None, "this OS refused an RWX page to the interpreter; map reading was still checked")
+                check("Region bytes sampled (entropy)", None, "needs the RWX page")
+            else:
+                check("RWX region detected", bool(rwx), f"{s['rwx_regions']} RWX, {s['unbacked_exec']} unbacked executable")
+                check("Region bytes sampled (entropy)", bool(rwx) and rwx[0]["entropy"] is not None,
+                      f"entropy {rwx[0]['entropy']}" if rwx else "")
         except memory.MemoryAccessError as exc:
             check("Memory map readable", False, f"{exc} (try running as root / Administrator)")
             _report(results)
@@ -90,10 +117,13 @@ def main() -> int:
           try:
             rules = yara_scanner.builtin_rules()
             check("YARA rules compile", True, f"{len(list(rules))} built-in rules")
-            res = yara_scanner.scan_process(fixture, [rules], scope="flagged", include_file=False)
-            hit = [m for m in res["matches"] if m["rule"] == "AetherEDR_SelfTest"]
-            check("YARA finds marker in live process memory", bool(hit),
-                  f"scanned {res['regions_scanned']} region(s), {res['bytes_scanned']} bytes")
+            if no_rwx:
+                check("YARA finds marker in live process memory", None, "needs the RWX page")
+            else:
+                res = yara_scanner.scan_process(fixture, [rules], scope="flagged", include_file=False)
+                hit = [m for m in res["matches"] if m["rule"] == "AetherEDR_SelfTest"]
+                check("YARA finds marker in live process memory", bool(hit),
+                      f"scanned {res['regions_scanned']} region(s), {res['bytes_scanned']} bytes")
           except Exception as exc:  # noqa: BLE001
             check("YARA engine", False, f"{type(exc).__name__}: {exc}")
 
