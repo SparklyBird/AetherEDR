@@ -1,0 +1,115 @@
+diff --git a/README.md b/README.md
+index 98e8c27..430c82b 100644
+--- a/README.md
++++ b/README.md
+@@ -98,7 +98,7 @@ python manage.py seed_demo            # python manage.py seed_demo --purge remov
+ | Area | Implementation |
+ | --- | --- |
+ | Process telemetry | `psutil` polling: creation, exit, parent/child lineage (PID reuse safe via create-time), command line, user, SHA-256 of the binary |
+-| Memory introspection | Linux: `/proc/<pid>/maps` + `/proc/<pid>/mem`. Windows: `VirtualQueryEx` / `ReadProcessMemory` / `GetMappedFileNameW` through `ctypes`. macOS: `task_for_pid` / `mach_vm_region` / `mach_vm_read_overwrite` through `ctypes`. Flags RWX, unbacked executable, executable mappings from temp or deleted files, PE/ELF/Mach-O headers in private memory, region entropy |
++| Memory introspection | Linux: `/proc/<pid>/maps` + `/proc/<pid>/mem`. Windows: `VirtualQueryEx` / `ReadProcessMemory` / `GetMappedFileNameW` through `ctypes`. macOS: `task_for_pid` / `mach_vm_region` / `mach_vm_read_overwrite` through `ctypes` (only for programs macOS lets a tool read, see Limitations). Flags RWX, unbacked executable, executable mappings from temp or deleted files, PE/ELF/Mach-O headers in private memory, region entropy |
+ | Network | Sockets mapped to PID and binary path; offline GeoIP/ASN; DGA-style hostname entropy (opt-in reverse DNS); beacon interval regularity |
+ | Detection | Pure-function rules (`edr/engine/rules.py`): lineage, masquerading, execution location, command-line patterns, memory, network. Risk = noisy-OR of finding weights, 0 to 100 |
+ | Baseline | Isolation Forest (scikit-learn) over per-process features, combined with an out-of-range term (see below) |
+@@ -255,7 +255,7 @@ Output is a self-contained folder. Build on each target OS; PyInstaller does not
+ ## Limitations
+ 
+ * **Short-lived network connections are still polled.** Process starts are announced by the OS, sockets are not. A connection that opens and closes between two polls is missed, and a process that exited before it could be read has no connection record. Lower `AETHER_INTERVAL` to narrow it. Notifications need root on Linux and macOS (macOS also needs Full Disk Access for the terminal app) and Administrator on Windows, otherwise the System sheet says "polling only" and why.
+-* **macOS is new and untested on real hardware.** The Mach memory backend (`edr/collector/_macos.py`) and the `eslogger` process-start source were written on Linux. Run `sudo -E .venv/bin/python -m edr.selftest` on a Mac first. Memory reads need root, and `task_for_pid` is refused for Apple platform binaries and hardened-runtime programs even then (SIP), so those show as protected. Start notifications need macOS 13 or later and Full Disk Access for the terminal app, otherwise the System sheet says "polling only". On Apple Silicon the selftest fixture may fail if the OS refuses an RWX page for the interpreter.
++* **macOS blocks most memory reads.** Apple limits `task_for_pid` to developer tools. Even as root it works only on programs that carry the `get-task-allow` entitlement (debug builds and similar), or on a machine with SIP relaxed. On a normal Mac nearly every process shows as protected under *Memory coverage*, and the self-test skips the memory checks. Process, lineage, network and hash telemetry still work. Start notifications use `eslogger`, which needs macOS 13 or later and Full Disk Access for the terminal app, otherwise the System sheet says "polling only". Full memory coverage on macOS needs Apple's Endpoint Security entitlement, which a standalone tool cannot get. The Mach backend (`edr/collector/_macos.py`) stays for debuggable programs and research machines. The `eslogger` source was written on Linux and has not been proven on a Mac yet.
+ * **Windows-only code has had less testing.** CI runs the unit tests and the live self-test on Windows and Ubuntu with Python 3.10 and 3.13 (`.github/workflows/ci.yml`). The Windows-only parts (`VirtualQueryEx`, the protected-process query, the WMI watcher) were written on Linux, so the self-test and CI are how they get proven on a real Windows host. Run `AetherEDR.bat selftest` on your own PC first. The Linux path and the shared logic are tested directly, including on Python 3.10.
+ * **Protected processes cannot be read by any user-mode program.** `lsass` with RunAsPPL, `csrss`, `System` and similar refuse memory reads even for Administrator, by design. AetherEDR cannot change that without a kernel driver. It does not hide the gap: those processes are classified as protected, counted under *Memory coverage* on the System sheet, marked in the process dossier ("no memory finding does not mean clean"), and their start, parent, command line and connections are still recorded.
+ * **Heuristics.** Weights are starting points. Expect false positives from security tools, game anti-cheat, packers and developer tooling. Tune `JIT_ALLOW` and the rule weights. Memory findings for a region that appears identically in many programs on the host (an OS component, overlay or security hook) are downweighted by content, not by vendor name. There is deliberately no vendor allow-list: a trusted product can be replaced or abused later. Silence a known-good case with a narrow exception (Trust), which is audited and reversible.
+diff --git a/edr/collector/_macos.py b/edr/collector/_macos.py
+index 47969b8..61102f5 100644
+--- a/edr/collector/_macos.py
++++ b/edr/collector/_macos.py
+@@ -5,8 +5,11 @@
+     mach_vm_read_overwrite   read bytes
+     proc_regionfilename      file path behind a region (libproc)
+ 
+-Limit: task_for_pid is refused for Apple platform binaries and hardened-runtime programs even for root
+-(System Integrity Protection). Those report as "protected", the same idea as Windows protected processes.
++Limit: Apple restricts task_for_pid to developer tools. Root gets a task port only for a target that carries
++the get-task-allow entitlement (debug builds and programs signed with it), or on a machine with SIP and AMFI
++relaxed. Ordinary programs, the system Python included, are refused with kern 5, and so are Apple platform
++binaries. Those report as "protected", the same idea as Windows protected processes. Full coverage on macOS
++needs Apple's Endpoint Security entitlement, which a standalone tool cannot get.
+ """
+ from __future__ import annotations
+ 
+diff --git a/edr/collector/memory.py b/edr/collector/memory.py
+index 406fe8b..b8fff1d 100644
+--- a/edr/collector/memory.py
++++ b/edr/collector/memory.py
+@@ -24,7 +24,7 @@ IS_MACOS = sys.platform == "darwin"
+ class MemoryAccessError(Exception):
+     """The process is gone or access was denied.
+ 
+-    reason: "gone" (exited), "protected" (Windows protected process or macOS SIP / hardened runtime: reads are blocked by design),
++    reason: "gone" (exited), "protected" (Windows protected process, or a macOS program that does not allow debugging: reads are blocked by design),
+     "denied" (no permission, usually another user's process while not elevated), "other".
+     """
+ 
+@@ -35,7 +35,7 @@ class MemoryAccessError(Exception):
+ 
+ REASON_TEXT = {
+     "protected": "This is a protected process. The OS blocks memory reads of these by design (Windows protected "
+-                 "processes, macOS SIP and hardened runtime), even for Administrator / root.",
++                 "processes; macOS only lets a tool read programs that allow debugging), even for Administrator / root.",
+     "denied": "No permission to read this process. Run AetherEDR as Administrator / root to cover other users' processes.",
+     "gone": "The process has exited.",
+     "other": "The memory could not be read.",
+diff --git a/edr/selftest.py b/edr/selftest.py
+index e0b20c0..99aaa44 100644
+--- a/edr/selftest.py
++++ b/edr/selftest.py
+@@ -55,6 +55,11 @@ CHILD_WINDOWS = (
+ )
+ 
+ 
++def _refused_by_os_policy(exc: Exception) -> bool:
++    """macOS limits task_for_pid to developer tools: a refusal there, as root, is the policy and not a fault."""
++    return sys.platform == "darwin" and getattr(exc, "reason", "") in ("protected", "denied")
++
++
+ def main() -> int:
+     import django
+ 
+@@ -94,6 +99,7 @@ def main() -> int:
+             _report(results)
+             return 1
+ 
++        mem_blocked = False     # the OS policy, not a fault, keeps this fixture's memory unreadable
+         try:
+             analysis = memory.analyze(fixture)
+             s = analysis["summary"]
+@@ -107,9 +113,14 @@ def main() -> int:
+                 check("Region bytes sampled (entropy)", bool(rwx) and rwx[0]["entropy"] is not None,
+                       f"entropy {rwx[0]['entropy']}" if rwx else "")
+         except memory.MemoryAccessError as exc:
+-            check("Memory map readable", False, f"{exc} (try running as root / Administrator)")
+-            _report(results)
+-            return 1
++            if not _refused_by_os_policy(exc):
++                check("Memory map readable", False, f"{exc} (try running as root / Administrator)")
++                _report(results)
++                return 1
++            mem_blocked = True
++            check("Memory map readable", None,
++                  "macOS refuses task_for_pid for ordinary programs, even as root. Process, network and "
++                  "start-event telemetry still work")
+ 
+         if not yara_scanner.AVAILABLE:
+             check("YARA memory scanning", None, "yara-python not installed (see requirements-yara.txt)")
+@@ -117,8 +128,8 @@ def main() -> int:
+           try:
+             rules = yara_scanner.builtin_rules()
+             check("YARA rules compile", True, f"{len(list(rules))} built-in rules")
+-            if no_rwx:
+-                check("YARA finds marker in live process memory", None, "needs the RWX page")
++            if no_rwx or mem_blocked:
++                check("YARA finds marker in live process memory", None, "needs readable process memory and the RWX page")
+             else:
+                 res = yara_scanner.scan_process(fixture, [rules], scope="flagged", include_file=False)
+                 hit = [m for m in res["matches"] if m["rule"] == "AetherEDR_SelfTest"]

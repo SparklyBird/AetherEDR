@@ -1,0 +1,396 @@
+diff --git a/README.md b/README.md
+index 98e8c27..6f7ab55 100644
+--- a/README.md
++++ b/README.md
+@@ -98,7 +98,7 @@ python manage.py seed_demo            # python manage.py seed_demo --purge remov
+ | Area | Implementation |
+ | --- | --- |
+ | Process telemetry | `psutil` polling: creation, exit, parent/child lineage (PID reuse safe via create-time), command line, user, SHA-256 of the binary |
+-| Memory introspection | Linux: `/proc/<pid>/maps` + `/proc/<pid>/mem`. Windows: `VirtualQueryEx` / `ReadProcessMemory` / `GetMappedFileNameW` through `ctypes`. macOS: `task_for_pid` / `mach_vm_region` / `mach_vm_read_overwrite` through `ctypes`. Flags RWX, unbacked executable, executable mappings from temp or deleted files, PE/ELF/Mach-O headers in private memory, region entropy |
++| Memory introspection | Linux: `/proc/<pid>/maps` + `/proc/<pid>/mem`. Windows: `VirtualQueryEx` / `ReadProcessMemory` / `GetMappedFileNameW` through `ctypes`. macOS: `task_for_pid` / `mach_vm_region` / `mach_vm_read_overwrite` through `ctypes` (only for programs macOS lets a tool read, see Limitations). Flags RWX, unbacked executable, executable mappings from temp or deleted files, PE/ELF/Mach-O headers in private memory, region entropy |
+ | Network | Sockets mapped to PID and binary path; offline GeoIP/ASN; DGA-style hostname entropy (opt-in reverse DNS); beacon interval regularity |
+ | Detection | Pure-function rules (`edr/engine/rules.py`): lineage, masquerading, execution location, command-line patterns, memory, network. Risk = noisy-OR of finding weights, 0 to 100 |
+ | Baseline | Isolation Forest (scikit-learn) over per-process features, combined with an out-of-range term (see below) |
+@@ -255,7 +255,7 @@ Output is a self-contained folder. Build on each target OS; PyInstaller does not
+ ## Limitations
+ 
+ * **Short-lived network connections are still polled.** Process starts are announced by the OS, sockets are not. A connection that opens and closes between two polls is missed, and a process that exited before it could be read has no connection record. Lower `AETHER_INTERVAL` to narrow it. Notifications need root on Linux and macOS (macOS also needs Full Disk Access for the terminal app) and Administrator on Windows, otherwise the System sheet says "polling only" and why.
+-* **macOS is new and untested on real hardware.** The Mach memory backend (`edr/collector/_macos.py`) and the `eslogger` process-start source were written on Linux. Run `sudo -E .venv/bin/python -m edr.selftest` on a Mac first. Memory reads need root, and `task_for_pid` is refused for Apple platform binaries and hardened-runtime programs even then (SIP), so those show as protected. Start notifications need macOS 13 or later and Full Disk Access for the terminal app, otherwise the System sheet says "polling only". On Apple Silicon the selftest fixture may fail if the OS refuses an RWX page for the interpreter.
++* **macOS blocks most memory reads.** Apple limits `task_for_pid` to developer tools. Even as root it works only on programs that carry the `get-task-allow` entitlement (debug builds and similar), or on a machine with SIP relaxed. On a normal Mac `task_for_pid` is refused even for root, so AetherEDR lists the memory map through Apple's `vmmap` instead (one niced subprocess per process, one at a time, paced to a fraction of each poll, rescans every 15 minutes). That keeps the RWX and unbacked-executable flags and mapped paths, but never the bytes: no header check, entropy, hex view or YARA for those processes. Apple's own system programs (`/System`, `/usr/bin` and similar) are not scanned and show as protected. Set `AETHER_VMMAP=0` to turn the `vmmap` fallback off. Process, lineage, network and hash telemetry are unaffected. Start notifications use `eslogger`, which needs macOS 13 or later and Full Disk Access for the terminal app, otherwise the System sheet says "polling only". Full memory coverage on macOS needs Apple's Endpoint Security entitlement, which a standalone tool cannot get. The Mach backend (`edr/collector/_macos.py`) stays for debuggable programs and research machines. The `eslogger` source was written on Linux and has not been proven on a Mac yet.
+ * **Windows-only code has had less testing.** CI runs the unit tests and the live self-test on Windows and Ubuntu with Python 3.10 and 3.13 (`.github/workflows/ci.yml`). The Windows-only parts (`VirtualQueryEx`, the protected-process query, the WMI watcher) were written on Linux, so the self-test and CI are how they get proven on a real Windows host. Run `AetherEDR.bat selftest` on your own PC first. The Linux path and the shared logic are tested directly, including on Python 3.10.
+ * **Protected processes cannot be read by any user-mode program.** `lsass` with RunAsPPL, `csrss`, `System` and similar refuse memory reads even for Administrator, by design. AetherEDR cannot change that without a kernel driver. It does not hide the gap: those processes are classified as protected, counted under *Memory coverage* on the System sheet, marked in the process dossier ("no memory finding does not mean clean"), and their start, parent, command line and connections are still recorded.
+ * **Heuristics.** Weights are starting points. Expect false positives from security tools, game anti-cheat, packers and developer tooling. Tune `JIT_ALLOW` and the rule weights. Memory findings for a region that appears identically in many programs on the host (an OS component, overlay or security hook) are downweighted by content, not by vendor name. There is deliberately no vendor allow-list: a trusted product can be replaced or abused later. Silence a known-good case with a narrow exception (Trust), which is audited and reversible.
+diff --git a/aether/settings.py b/aether/settings.py
+index 3200c76..6381bd6 100644
+--- a/aether/settings.py
++++ b/aether/settings.py
+@@ -118,7 +118,7 @@ AETHER = {
+     "COLLECT_INTERVAL": float(os.environ.get("AETHER_INTERVAL", "5")),
+     "STATS_INTERVAL": 30.0,            # per-process stats sampling for the baseline
+     "MEMSCAN_DELAYS": (2.0, 30.0),     # rescans after first sight, then periodic
+-    "MEMSCAN_PERIOD": 300.0,
++    "MEMSCAN_PERIOD": 900.0 if sys.platform == "darwin" else 300.0,   # macOS lists each map through a subprocess
+     "MEMSCAN_PER_POLL": 25,
+     "ALERT_THRESHOLD": int(os.environ.get("AETHER_ALERT_THRESHOLD", "40")),
+     "REVERSE_DNS": os.environ.get("AETHER_REVERSE_DNS") == "1",  # emits DNS queries
+diff --git a/edr/collector/_macos.py b/edr/collector/_macos.py
+index 47969b8..63c0200 100644
+--- a/edr/collector/_macos.py
++++ b/edr/collector/_macos.py
+@@ -5,17 +5,30 @@
+     mach_vm_read_overwrite   read bytes
+     proc_regionfilename      file path behind a region (libproc)
+ 
+-Limit: task_for_pid is refused for Apple platform binaries and hardened-runtime programs even for root
+-(System Integrity Protection). Those report as "protected", the same idea as Windows protected processes.
++Limit: Apple restricts task_for_pid to developer tools. Root gets a task port only for a target that carries
++the get-task-allow entitlement (debug builds and programs signed with it), or on a machine with SIP and AMFI
++relaxed. Ordinary programs, the system Python included, are refused with kern 5, and so are Apple platform
++binaries. Those report as "protected", the same idea as Windows protected processes. Full coverage on macOS
++needs Apple's Endpoint Security entitlement, which a standalone tool cannot get.
++
++Fallback: Apple's own `vmmap` tool is allowed to look where Mach says no, so the memory map of a refused
++process is read from its text output (one subprocess per process, niced, one at a time, time limited). That
++gives RWX and unbacked-executable flags and mapped paths, but never the bytes: no header check, entropy or YARA.
++Set AETHER_VMMAP=0 to turn the fallback off.
+ """
+ from __future__ import annotations
+ 
+ import ctypes
+ import os
++import re
++import subprocess
+ import threading
++import time
+ 
+ from .memory import MemoryAccessError, Region
+ 
++SLOW = True    # a scan can cost a subprocess: the collector paces memory scans on this platform
++
+ KERN_SUCCESS = 0
+ KERN_INVALID_ADDRESS = 1             # mach_vm_region: no region at or above this address, the walk is done
+ VM_REGION_BASIC_INFO_64 = 9
+@@ -114,7 +127,7 @@ def _region_path(pid: int, address: int) -> str:
+     return buf.value.decode("utf-8", "replace") if n > 0 else ""
+ 
+ 
+-def enumerate_regions(pid: int) -> list[Region]:
++def _mach_regions(pid: int) -> list[Region]:
+     lib = _load()
+     task = _task(pid)
+     regions: list[Region] = []
+@@ -148,6 +161,126 @@ def enumerate_regions(pid: int) -> list[Region]:
+     return regions
+ 
+ 
++# --- vmmap fallback ------------------------------------------------------------------------------------
++VMMAP = "/usr/bin/vmmap"
++VMMAP_ENABLED = os.environ.get("AETHER_VMMAP", "1") != "0"
++VMMAP_TIMEOUT = 20.0
++REFUSAL_MEMORY = 900.0     # seconds before a refused process is asked again
++# Sealed system volume: SIP keeps injected code out of these, and they are most of the process list
++_PLATFORM_PREFIXES = ("/System/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/", "/bin/", "/sbin/",
++                      "/Library/Apple/")
++_vmmap_lock = threading.Lock()
++_refused: dict[int, tuple[float, str, str]] = {}
++
++# One region per row, in the layout vmmap has printed for years:
++#   REGION TYPE   START - END   [ VSIZE  RSDNT  DIRTY   SWAP] PRT/MAX SHRMOD [PURGE]  REGION DETAIL
++# The type can hold spaces ("mapped file"), the detail is a path, a zone or a note. Anything else is skipped.
++_ROW = re.compile(
++    r"^\s*(?:(?P<label>\S.*?)\s+)?(?P<start>[0-9a-fA-F]{4,})\s*-\s*(?P<end>[0-9a-fA-F]{4,})\s+\[[^\]]*\]\s+"
++    r"(?P<prot>[r-][w-][x-])/[r-][w-][x-]\s+SM=(?P<sm>\S+)\s*(?P<detail>.*?)\s*$"
++)
++_PATH = re.compile(r"(?:^|\s)(/.*)$")
++
++
++def classify_label(label: str, path: str, executable: bool) -> tuple[str, bool, bool]:
++    """(kind, unbacked, suspicious_path) from a vmmap region type and its file path."""
++    low = label.lower()
++    if low.startswith("stack"):
++        return "stack", True, False
++    if low.startswith("malloc"):
++        return "heap", True, False
++    # "__TEXT", "__DATA_CONST" and the like are segments of a Mach-O image, even when no path is printed
++    if label.startswith("__") or low.startswith("mapped file") or path:
++        return ("image" if executable else "mapped"), False, classify(path, executable)[2]
++    return "private", True, False
++
++
++def parse_vmmap(text: str) -> list[Region]:
++    """Regions from `vmmap -w -interleaved` output. Headers, legend and summary lines are skipped."""
++    regions: list[Region] = []
++    for line in text.splitlines():
++        m = _ROW.match(line)
++        if not m:
++            continue
++        start, end = int(m["start"], 16), int(m["end"], 16)
++        if end <= start:
++            continue
++        r, w, x = m["prot"][0] == "r", m["prot"][1] == "w", m["prot"][2] == "x"
++        found = _PATH.search(m["detail"])
++        path = found.group(1) if found else ""
++        kind, unbacked, susp = classify_label(m["label"] or "", path, x)
++        bits = (VM_PROT_READ if r else 0) | (VM_PROT_WRITE if w else 0) | (VM_PROT_EXECUTE if x else 0)
++        regions.append(Region(
++            start=start, size=end - start, perms=perm_string(bits, m["sm"] in ("SHM", "ALI", "S/A")), kind=kind,
++            path=path, readable=r, writable=w, executable=x, rwx=(r and w and x),
++            unbacked=unbacked and x, susp_path=susp and x,
++        ))
++        if len(regions) >= MAX_REGIONS:
++            break
++    return regions
++
++
++def _is_platform_binary(pid: int) -> bool:
++    try:
++        import psutil
++        return psutil.Process(pid).exe().startswith(_PLATFORM_PREFIXES)
++    except Exception:  # noqa: BLE001  gone, no permission, psutil missing: scan it like any other
++        return False
++
++
++def _run_vmmap(pid: int) -> tuple[str, str]:
++    cmd = [VMMAP, "-w", "-interleaved", str(pid)]
++    if os.path.exists("/usr/bin/nice"):
++        cmd = ["/usr/bin/nice", "-n", "10"] + cmd       # the machine's own work comes first
++    with _vmmap_lock:
++        try:
++            done = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
++                                  stdin=subprocess.DEVNULL, timeout=VMMAP_TIMEOUT)
++        except subprocess.TimeoutExpired as exc:
++            raise MemoryAccessError(f"vmmap needed more than {VMMAP_TIMEOUT:g}s for pid {pid}") from exc
++        except OSError as exc:
++            raise MemoryAccessError(f"vmmap could not be started ({exc})") from exc
++    return done.stdout, done.stderr
++
++
++def _vmmap_regions(pid: int, refusal: MemoryAccessError) -> list[Region]:
++    if not os.path.exists(VMMAP):
++        raise refusal
++    if _is_platform_binary(pid):
++        raise MemoryAccessError(f"pid {pid} is a macOS system program", "protected")
++    cached = _refused.get(pid)
++    if cached and time.monotonic() < cached[0]:
++        raise MemoryAccessError(cached[1], cached[2])
++    out, err = _run_vmmap(pid)
++    regions = parse_vmmap(out)
++    if regions:
++        _refused.pop(pid, None)
++        return regions
++    # no region rows: the process is gone, or vmmap was refused as well
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError as exc:
++        raise MemoryAccessError(f"pid {pid} gone", "gone") from exc
++    except PermissionError:
++        pass
++    reason = "protected" if os.geteuid() == 0 else "denied"
++    first = next((ln.strip() for ln in err.splitlines() if ln.strip()), "")
++    message = f"vmmap refused pid {pid}" + (f": {first[:100]}" if first else "")
++    if len(_refused) > 4096:
++        _refused.clear()
++    _refused[pid] = (time.monotonic() + REFUSAL_MEMORY, message, reason)
++    raise MemoryAccessError(message, reason)
++
++
++def enumerate_regions(pid: int) -> list[Region]:
++    try:
++        return _mach_regions(pid)
++    except MemoryAccessError as exc:
++        if exc.reason not in ("protected", "denied") or not VMMAP_ENABLED:
++            raise
++        return _vmmap_regions(pid, exc)
++
++
+ def read_memory(pid: int, address: int, size: int) -> bytes:
+     if size <= 0:
+         return b""
+diff --git a/edr/collector/collector.py b/edr/collector/collector.py
+index 90d249f..3e2d4d6 100644
+--- a/edr/collector/collector.py
++++ b/edr/collector/collector.py
+@@ -138,6 +138,7 @@ class Collector:
+         memscan_per_poll: int = 25,
+         memscan_delays: tuple[float, ...] = (2.0, 30.0),
+         memscan_period: float = 300.0,
++        memscan_budget: float | None = None,
+         hash_binaries: bool = True,
+         include_kernel_threads: bool = False,
+         initial_spread: float = 60.0,
+@@ -149,6 +150,9 @@ class Collector:
+         self.memscan_per_poll = memscan_per_poll
+         self.memscan_delays = memscan_delays
+         self.memscan_period = memscan_period
++        # seconds of one poll that memory scans may use. Only a platform where a scan costs a subprocess (macOS)
++        # needs it: the rest of the poll and the machine stay calm, and scans that did not fit wait for the next poll
++        self.memscan_budget = memscan_budget if memscan_budget is not None else (0.3 * interval if memory.SLOW_SCAN else None)
+         self.hash_binaries = hash_binaries
+         self.include_kernel_threads = include_kernel_threads
+         self.initial_spread = initial_spread  # spreads first-poll memory scans over N seconds
+@@ -316,7 +320,10 @@ class Collector:
+             key=lambda t: t[0],
+         )[: self.memscan_per_poll]
+         events: list[dict] = []
+-        for _, key in due:
++        started = time.monotonic()
++        for n, (_, key) in enumerate(due):
++            if n and self.memscan_budget and time.monotonic() - started > self.memscan_budget:
++                break
+             rec = self.known[key]
+             ev = self.scan_memory(key[0], rec["create_time"], now)
+             self._schedule_next_mem(rec, now)
+diff --git a/edr/collector/memory.py b/edr/collector/memory.py
+index 406fe8b..453ef39 100644
+--- a/edr/collector/memory.py
++++ b/edr/collector/memory.py
+@@ -24,7 +24,7 @@ IS_MACOS = sys.platform == "darwin"
+ class MemoryAccessError(Exception):
+     """The process is gone or access was denied.
+ 
+-    reason: "gone" (exited), "protected" (Windows protected process or macOS SIP / hardened runtime: reads are blocked by design),
++    reason: "gone" (exited), "protected" (Windows protected process, or a macOS program that does not allow debugging: reads are blocked by design),
+     "denied" (no permission, usually another user's process while not elevated), "other".
+     """
+ 
+@@ -35,7 +35,7 @@ class MemoryAccessError(Exception):
+ 
+ REASON_TEXT = {
+     "protected": "This is a protected process. The OS blocks memory reads of these by design (Windows protected "
+-                 "processes, macOS SIP and hardened runtime), even for Administrator / root.",
++                 "processes; macOS only lets a tool read programs that allow debugging), even for Administrator / root.",
+     "denied": "No permission to read this process. Run AetherEDR as Administrator / root to cover other users' processes.",
+     "gone": "The process has exited.",
+     "other": "The memory could not be read.",
+@@ -87,6 +87,8 @@ elif IS_MACOS:
+ else:  # BSD and others: process + socket telemetry only
+     _impl = None
+ 
++SLOW_SCAN = bool(getattr(_impl, "SLOW", False))   # a scan can cost a subprocess, so the collector paces them
++
+ 
+ def supported() -> bool:
+     return _impl is not None
+diff --git a/edr/selftest.py b/edr/selftest.py
+index e0b20c0..09be003 100644
+--- a/edr/selftest.py
++++ b/edr/selftest.py
+@@ -55,6 +55,11 @@ CHILD_WINDOWS = (
+ )
+ 
+ 
++def _refused_by_os_policy(exc: Exception) -> bool:
++    """macOS limits task_for_pid to developer tools: a refusal there, as root, is the policy and not a fault."""
++    return sys.platform == "darwin" and getattr(exc, "reason", "") in ("protected", "denied")
++
++
+ def main() -> int:
+     import django
+ 
+@@ -94,22 +99,37 @@ def main() -> int:
+             _report(results)
+             return 1
+ 
++        mem_blocked = False     # the OS policy, not a fault, keeps this fixture's memory unreadable
+         try:
+             analysis = memory.analyze(fixture)
+             s = analysis["summary"]
+             check("Memory map readable", s["total_regions"] > 0, f"{s['total_regions']} regions")
+             rwx = [r for r in analysis["regions"] if r["rwx"]]
++            if sys.platform == "darwin" and (rwx or analysis["regions"]):
++                # the map can come from vmmap while the bytes stay out of reach
++                try:
++                    memory.read_memory(fixture, (rwx or analysis["regions"])[0]["start"], 16)
++                except memory.MemoryAccessError as exc:
++                    mem_blocked = _refused_by_os_policy(exc)
+             if no_rwx:
+                 check("RWX region detected", None, "this OS refused an RWX page to the interpreter; map reading was still checked")
+                 check("Region bytes sampled (entropy)", None, "needs the RWX page")
++            elif mem_blocked:
++                check("RWX region detected", bool(rwx), f"{s['rwx_regions']} RWX, {s['unbacked_exec']} unbacked executable (map from vmmap)")
++                check("Region bytes sampled (entropy)", None, "macOS does not let this tool read the bytes")
+             else:
+                 check("RWX region detected", bool(rwx), f"{s['rwx_regions']} RWX, {s['unbacked_exec']} unbacked executable")
+                 check("Region bytes sampled (entropy)", bool(rwx) and rwx[0]["entropy"] is not None,
+                       f"entropy {rwx[0]['entropy']}" if rwx else "")
+         except memory.MemoryAccessError as exc:
+-            check("Memory map readable", False, f"{exc} (try running as root / Administrator)")
+-            _report(results)
+-            return 1
++            if not _refused_by_os_policy(exc):
++                check("Memory map readable", False, f"{exc} (try running as root / Administrator)")
++                _report(results)
++                return 1
++            mem_blocked = True
++            check("Memory map readable", None,
++                  "macOS refuses task_for_pid for ordinary programs, even as root. Process, network and "
++                  "start-event telemetry still work")
+ 
+         if not yara_scanner.AVAILABLE:
+             check("YARA memory scanning", None, "yara-python not installed (see requirements-yara.txt)")
+@@ -117,8 +137,8 @@ def main() -> int:
+           try:
+             rules = yara_scanner.builtin_rules()
+             check("YARA rules compile", True, f"{len(list(rules))} built-in rules")
+-            if no_rwx:
+-                check("YARA finds marker in live process memory", None, "needs the RWX page")
++            if no_rwx or mem_blocked:
++                check("YARA finds marker in live process memory", None, "needs readable process memory and the RWX page")
+             else:
+                 res = yara_scanner.scan_process(fixture, [rules], scope="flagged", include_file=False)
+                 hit = [m for m in res["matches"] if m["rule"] == "AetherEDR_SelfTest"]
+diff --git a/edr/tests.py b/edr/tests.py
+index 34c11de..668394b 100644
+--- a/edr/tests.py
++++ b/edr/tests.py
+@@ -84,6 +84,50 @@ class MemoryParsingTests(SimpleTestCase):
+         self.assertEqual(_macos.perm_string(7, False), "rwxp")
+         self.assertEqual(_macos.perm_string(5, True), "r-xs")
+ 
++    def test_vmmap_rows(self):
++        # rows follow the layout vmmap prints; headers, submap and summary lines must be skipped
++        text = "\n".join([
++            "Virtual Memory Map of process 264 (Some App)",
++            "==== Non-writable regions for process 264",
++            "REGION TYPE                      START - END             [ VSIZE  RSDNT  DIRTY   SWAP] PRT/MAX SHRMOD PURGE    REGION DETAIL",
++            "__TEXT                 0000000100000000-0000000100001000 [    4K     4K     0K     0K] r-x/rwx SM=COW          /Applications/Some App.app/Contents/MacOS/Some App",
++            "mapped file            0000000107800000-00000001087a5000 [ 15.6M     0K     0K     0K] r--/r-x SM=ALI          /usr/share/icu/icudt46l.dat",
++            "STACK GUARD            0000000100ea2000-0000000100ea3000 [    4K     0K     0K     0K] ---/rwx SM=NUL          stack guard for thread 1",
++            "==== Writable regions for process 264",
++            "MALLOC_TINY            0000000100c00000-0000000100d00000 [ 1024K    64K    64K     0K] rw-/rwx SM=PRV          DefaultMallocZone_0x100b72000",
++            "VM_ALLOCATE            0000000200000000-0000000200004000 [   16K     8K     8K     0K] rwx/rwx SM=PRV          ",
++            "Submap 90000000-9fffffff r--/r--  machine-wide submap",
++            "==== Summary for process 264",
++        ])
++        regions = _macos.parse_vmmap(text)
++        self.assertEqual(len(regions), 5)
++        text_seg, mapped, guard, malloc, jit = regions
++        self.assertEqual((text_seg.kind, text_seg.perms, text_seg.size, text_seg.unbacked), ("image", "r-xp", 0x1000, False))
++        self.assertEqual(text_seg.path, "/Applications/Some App.app/Contents/MacOS/Some App")
++        self.assertEqual((mapped.kind, mapped.perms, mapped.executable), ("mapped", "r--s", False))
++        self.assertEqual(guard.kind, "stack")
++        self.assertEqual((malloc.kind, malloc.writable, malloc.unbacked), ("heap", True, False))
++        self.assertEqual((jit.kind, jit.rwx, jit.unbacked), ("private", True, True))
++        self.assertEqual(_macos.parse_vmmap("no region rows here\n"), [])
++
++    def test_memory_scans_are_paced(self):
++        c = Collector(memscan=False, initial_spread=0.0, memscan_budget=0.01)
++        c.memscan = True
++        now = time.time()
++        for pid in (101, 102, 103):
++            c.known[(pid, 1.0)] = {"create_time": 1.0, "next_mem": now - 1, "mem_stage": 0}
++        seen = []
++
++        def slow_scan(pid, create_time, now=None):
++            seen.append(pid)
++            time.sleep(0.03)
++
++        c.scan_memory = slow_scan
++        c._memory_events(now)
++        self.assertEqual(len(seen), 1)              # the budget ran out after the first scan
++        c._memory_events(now + 0.5)
++        self.assertEqual(len(set(seen)), 2)         # the next poll takes the next due process, not the same one
++
+     def test_eslogger_exec_layout(self):
+         line = json.dumps({"event": {"exec": {"target": {"audit_token": {"pid": 4242}, "ppid": 1,
+                                                           "executable": {"path": "/bin/ls"}}}}})
