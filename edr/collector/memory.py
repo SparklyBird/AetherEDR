@@ -1,7 +1,8 @@
-"""Process memory reading for Linux and Windows.
+"""Process memory reading for Linux, Windows and macOS.
 
 Linux  : /proc/<pid>/maps + /proc/<pid>/mem
 Windows: VirtualQueryEx + ReadProcessMemory through ctypes (kernel32/psapi)
+macOS  : task_for_pid + mach_vm_region + mach_vm_read_overwrite through ctypes (needs root)
 
 Public API
     enumerate_regions(pid) -> list[Region]
@@ -17,12 +18,13 @@ from dataclasses import asdict, dataclass
 
 IS_WINDOWS = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
+IS_MACOS = sys.platform == "darwin"
 
 
 class MemoryAccessError(Exception):
     """The process is gone or access was denied.
 
-    reason: "gone" (exited), "protected" (Windows protected process, memory reads are blocked by design),
+    reason: "gone" (exited), "protected" (Windows protected process or macOS SIP / hardened runtime: reads are blocked by design),
     "denied" (no permission, usually another user's process while not elevated), "other".
     """
 
@@ -32,7 +34,8 @@ class MemoryAccessError(Exception):
 
 
 REASON_TEXT = {
-    "protected": "This is a protected process. Windows blocks memory reads of these by design, even for Administrator.",
+    "protected": "This is a protected process. The OS blocks memory reads of these by design (Windows protected "
+                 "processes, macOS SIP and hardened runtime), even for Administrator / root.",
     "denied": "No permission to read this process. Run AetherEDR as Administrator / root to cover other users' processes.",
     "gone": "The process has exited.",
     "other": "The memory could not be read.",
@@ -43,7 +46,7 @@ REASON_TEXT = {
 class Region:
     start: int
     size: int
-    perms: str            # rwxp style on Linux; synthesized on Windows (e.g. "rwx-")
+    perms: str            # rwxp style on Linux; synthesized on Windows (e.g. "rwx-") and macOS
     kind: str             # image | mapped | private | stack | heap | special | memfd | deleted
     path: str = ""
     protect: str = ""     # Windows protection constant name, e.g. PAGE_EXECUTE_READWRITE
@@ -53,7 +56,7 @@ class Region:
     rwx: bool = False
     unbacked: bool = False       # executable memory with no on-disk image behind it
     susp_path: bool = False      # executable mapping from a user-writable location
-    header: str = ""             # "MZ-PE" | "ELF" when found at region start (filled by analyze)
+    header: str = ""             # "MZ-PE" | "ELF" | "MACHO" when found at region start (filled by analyze)
     entropy: float | None = None  # Shannon entropy of first sampled bytes
 
     @property
@@ -79,7 +82,9 @@ if IS_LINUX:
     from . import _linux as _impl
 elif IS_WINDOWS:
     from . import _windows as _impl
-else:  # macOS / BSD: process + socket telemetry only
+elif IS_MACOS:
+    from . import _macos as _impl
+else:  # BSD and others: process + socket telemetry only
     _impl = None
 
 
@@ -109,6 +114,8 @@ def detect_header(sample: bytes) -> str:
         return "MZ"
     if sample[:4] == b"\x7fELF":
         return "ELF"
+    if sample[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):   # Mach-O 64 / 32 bit, little endian
+        return "MACHO"
     return ""
 
 
@@ -116,7 +123,9 @@ def detect_header(sample: bytes) -> str:
 # executable pages for good reason (V8, .NET, JVM, Qt QML, SpiderMonkey, LuaJIT, CEF)
 JIT_RUNTIME_MODULES = ("clrjit", "coreclr", "libcoreclr", "libjvm", "jvm.dll", "libcef", "chrome_elf", "libnode",
                        "node.dll", "v8_context_snapshot", "qt5qml", "qt6qml", "libqt5qml", "libqt6qml", "mozjs",
-                       "xul.dll", "libxul", "luajit", "lua51.dll")
+                       "xul.dll", "libxul", "luajit", "lua51.dll",
+                       # macOS: WebKit's JIT, and the framework bundles Electron and Chromium apps load
+                       "javascriptcore", "electron framework", "chromium framework", "chrome framework")
 
 
 def detect_runtimes(regions: list[Region]) -> list[str]:

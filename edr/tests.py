@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import ctypes
 import io
 import json
 import os
@@ -16,7 +17,7 @@ from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from rest_framework.test import APIClient
 
 from edr import runtime
-from edr.collector import memory
+from edr.collector import _macos, events, memory
 from edr.collector._linux import parse_maps
 from edr.collector._winconst import (MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
                                      PAGE_EXECUTE_WRITECOPY, classify_region)
@@ -70,7 +71,26 @@ class MemoryParsingTests(SimpleTestCase):
         pe[0x80:0x84] = b"PE\x00\x00"
         self.assertEqual(memory.detect_header(bytes(pe)), "MZ-PE")
         self.assertEqual(memory.detect_header(b"\x7fELF\x02\x01"), "ELF")
+        self.assertEqual(memory.detect_header(b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"), "MACHO")
         self.assertEqual(memory.detect_header(b"hello"), "")
+
+    def test_macos_classification(self):
+        # pure helpers: they run on every OS, only the Mach calls need a Mac
+        self.assertEqual(ctypes.sizeof(_macos._BasicInfo) // 4, _macos.VM_REGION_BASIC_INFO_COUNT_64)
+        self.assertEqual(_macos.classify("", True), ("private", True, False))
+        self.assertEqual(_macos.classify("/usr/lib/libSystem.B.dylib", True), ("image", False, False))
+        self.assertTrue(_macos.classify("/private/var/folders/ab/T/x.dylib", True)[2])
+        self.assertTrue(_macos.classify("/Users/me/Downloads/x.dylib", True)[2])
+        self.assertEqual(_macos.perm_string(7, False), "rwxp")
+        self.assertEqual(_macos.perm_string(5, True), "r-xs")
+
+    def test_eslogger_exec_layout(self):
+        line = json.dumps({"event": {"exec": {"target": {"audit_token": {"pid": 4242}, "ppid": 1,
+                                                          "executable": {"path": "/bin/ls"}}}}})
+        self.assertEqual(events.EsloggerExec.parse(line), (4242, 1, "ls"))
+        for bad in ("{}", "not json", '{"event": {"exec": {"target": {}}}}'):
+            with self.assertRaises((ValueError, KeyError, TypeError)):
+                events.EsloggerExec.parse(bad)
 
 
 class RuleTests(SimpleTestCase):

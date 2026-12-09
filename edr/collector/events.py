@@ -7,12 +7,14 @@ polling carries on for everything else (connections, memory, exits).
 
 Linux    netlink process connector (needs root, a kernel with CONFIG_PROC_EVENTS)
 Windows  WMI Win32_ProcessStartTrace through a PowerShell child process (needs Administrator)
+macOS    `eslogger exec` (macOS 13+, needs root and Full Disk Access for the terminal app)
 
 Where a source is not available the collector falls back to polling and says why on the System sheet.
 """
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import socket
@@ -227,10 +229,91 @@ class WmiStartTrace(EventSource):
                 pass
 
 
+# -- macOS ---------------------------------------------------------------------------------------------
+class EsloggerExec(EventSource):
+    """`eslogger exec` prints one JSON object per exec. The Endpoint Security API behind it needs an
+    entitlement only Apple can grant, so a self-contained tool reads the tool Apple ships instead."""
+
+    kind = "eslogger"
+    BINARY = "/usr/bin/eslogger"
+    parse_errors = 0
+
+    @staticmethod
+    def parse(line: str) -> tuple[int, int | None, str | None]:
+        """(pid, ppid, name) of the new process. Raises ValueError, KeyError or TypeError on another layout."""
+        target = json.loads(line)["event"]["exec"]["target"]
+        pid = int(target["audit_token"]["pid"])
+        ppid = target.get("ppid")
+        path = (target.get("executable") or {}).get("path") or ""
+        return pid, (int(ppid) if ppid is not None else None), (os.path.basename(path) or None)
+
+    def run(self) -> None:
+        if not os.path.exists(self.BINARY):
+            self.error = "eslogger not found. It ships with macOS 13 and later"
+            return
+        try:
+            proc = subprocess.Popen([self.BINARY, "exec"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+        except OSError as exc:
+            self.error = f"eslogger could not be started ({exc})"
+            return
+        self._proc = proc
+        tail: deque[str] = deque(maxlen=5)
+
+        def drain() -> None:
+            for text in proc.stderr:
+                tail.append(text.strip())
+
+        threading.Thread(target=drain, name="aether-eslogger-stderr", daemon=True).start()
+        deadline = time.time() + 1.5          # a refused start (no root, no Full Disk Access) exits right away
+        while time.time() < deadline and proc.poll() is None and not self.stop_event.is_set():
+            time.sleep(0.05)
+        if proc.poll() is not None:
+            time.sleep(0.1)                   # let the stderr thread catch up
+            why = " ".join(t for t in tail if t)[:160]
+            self.error = f"eslogger exited: {why or 'no message'}. Needs root and Full Disk Access for this terminal"
+            return
+        self.active = True
+        try:
+            for line in proc.stdout:
+                if self.stop_event.is_set():
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    pid, ppid, name = self.parse(line)
+                except (ValueError, KeyError, TypeError):
+                    self.parse_errors += 1
+                    if self.parse_errors == 1:
+                        self.error = "eslogger output was not in the expected layout"
+                    continue
+                self._seen(pid, name=name, ppid=ppid)
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.active = False
+            if proc.poll() is None:
+                proc.terminate()
+            if not self.error and not self.stop_event.is_set():
+                self.error = "eslogger ended"
+
+    def stop(self) -> None:
+        super().stop()
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
 def create(wake: Callable[[], None] | None = None) -> EventSource | None:
     """The event source for this platform, not started yet. None where there is none."""
     if sys.platform.startswith("linux") and os.name == "posix":
         return ProcConnector(wake)
     if sys.platform == "win32":
         return WmiStartTrace(wake)
+    if sys.platform == "darwin":
+        return EsloggerExec(wake)
     return None
