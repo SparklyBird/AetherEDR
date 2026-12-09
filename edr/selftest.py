@@ -55,6 +55,11 @@ CHILD_WINDOWS = (
 )
 
 
+def _refused_by_os_policy(exc: Exception) -> bool:
+    """macOS limits task_for_pid to developer tools: a refusal there, as root, is the policy and not a fault."""
+    return sys.platform == "darwin" and getattr(exc, "reason", "") in ("protected", "denied")
+
+
 def main() -> int:
     import django
 
@@ -94,22 +99,37 @@ def main() -> int:
             _report(results)
             return 1
 
+        mem_blocked = False     # the OS policy, not a fault, keeps this fixture's memory unreadable
         try:
             analysis = memory.analyze(fixture)
             s = analysis["summary"]
             check("Memory map readable", s["total_regions"] > 0, f"{s['total_regions']} regions")
             rwx = [r for r in analysis["regions"] if r["rwx"]]
+            if sys.platform == "darwin" and (rwx or analysis["regions"]):
+                # the map can come from vmmap while the bytes stay out of reach
+                try:
+                    memory.read_memory(fixture, (rwx or analysis["regions"])[0]["start"], 16)
+                except memory.MemoryAccessError as exc:
+                    mem_blocked = _refused_by_os_policy(exc)
             if no_rwx:
                 check("RWX region detected", None, "this OS refused an RWX page to the interpreter; map reading was still checked")
                 check("Region bytes sampled (entropy)", None, "needs the RWX page")
+            elif mem_blocked:
+                check("RWX region detected", bool(rwx), f"{s['rwx_regions']} RWX, {s['unbacked_exec']} unbacked executable (map from vmmap)")
+                check("Region bytes sampled (entropy)", None, "macOS does not let this tool read the bytes")
             else:
                 check("RWX region detected", bool(rwx), f"{s['rwx_regions']} RWX, {s['unbacked_exec']} unbacked executable")
                 check("Region bytes sampled (entropy)", bool(rwx) and rwx[0]["entropy"] is not None,
                       f"entropy {rwx[0]['entropy']}" if rwx else "")
         except memory.MemoryAccessError as exc:
-            check("Memory map readable", False, f"{exc} (try running as root / Administrator)")
-            _report(results)
-            return 1
+            if not _refused_by_os_policy(exc):
+                check("Memory map readable", False, f"{exc} (try running as root / Administrator)")
+                _report(results)
+                return 1
+            mem_blocked = True
+            check("Memory map readable", None,
+                  "macOS refuses task_for_pid for ordinary programs, even as root. Process, network and "
+                  "start-event telemetry still work")
 
         if not yara_scanner.AVAILABLE:
             check("YARA memory scanning", None, "yara-python not installed (see requirements-yara.txt)")
@@ -117,8 +137,8 @@ def main() -> int:
           try:
             rules = yara_scanner.builtin_rules()
             check("YARA rules compile", True, f"{len(list(rules))} built-in rules")
-            if no_rwx:
-                check("YARA finds marker in live process memory", None, "needs the RWX page")
+            if no_rwx or mem_blocked:
+                check("YARA finds marker in live process memory", None, "needs readable process memory and the RWX page")
             else:
                 res = yara_scanner.scan_process(fixture, [rules], scope="flagged", include_file=False)
                 hit = [m for m in res["matches"] if m["rule"] == "AetherEDR_SelfTest"]

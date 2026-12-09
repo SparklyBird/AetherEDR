@@ -24,7 +24,7 @@ IS_MACOS = sys.platform == "darwin"
 class MemoryAccessError(Exception):
     """The process is gone or access was denied.
 
-    reason: "gone" (exited), "protected" (Windows protected process or macOS SIP / hardened runtime: reads are blocked by design),
+    reason: "gone" (exited), "protected" (Windows protected process, or a macOS program that does not allow debugging: reads are blocked by design),
     "denied" (no permission, usually another user's process while not elevated), "other".
     """
 
@@ -35,7 +35,7 @@ class MemoryAccessError(Exception):
 
 REASON_TEXT = {
     "protected": "This is a protected process. The OS blocks memory reads of these by design (Windows protected "
-                 "processes, macOS SIP and hardened runtime), even for Administrator / root.",
+                 "processes; macOS only lets a tool read programs that allow debugging), even for Administrator / root.",
     "denied": "No permission to read this process. Run AetherEDR as Administrator / root to cover other users' processes.",
     "gone": "The process has exited.",
     "other": "The memory could not be read.",
@@ -86,6 +86,8 @@ elif IS_MACOS:
     from . import _macos as _impl
 else:  # BSD and others: process + socket telemetry only
     _impl = None
+
+SLOW_SCAN = bool(getattr(_impl, "SLOW", False))   # a scan can cost a subprocess, so the collector paces them
 
 
 def supported() -> bool:

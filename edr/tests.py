@@ -84,6 +84,50 @@ class MemoryParsingTests(SimpleTestCase):
         self.assertEqual(_macos.perm_string(7, False), "rwxp")
         self.assertEqual(_macos.perm_string(5, True), "r-xs")
 
+    def test_vmmap_rows(self):
+        # rows follow the layout vmmap prints; headers, submap and summary lines must be skipped
+        text = "\n".join([
+            "Virtual Memory Map of process 264 (Some App)",
+            "==== Non-writable regions for process 264",
+            "REGION TYPE                      START - END             [ VSIZE  RSDNT  DIRTY   SWAP] PRT/MAX SHRMOD PURGE    REGION DETAIL",
+            "__TEXT                 0000000100000000-0000000100001000 [    4K     4K     0K     0K] r-x/rwx SM=COW          /Applications/Some App.app/Contents/MacOS/Some App",
+            "mapped file            0000000107800000-00000001087a5000 [ 15.6M     0K     0K     0K] r--/r-x SM=ALI          /usr/share/icu/icudt46l.dat",
+            "STACK GUARD            0000000100ea2000-0000000100ea3000 [    4K     0K     0K     0K] ---/rwx SM=NUL          stack guard for thread 1",
+            "==== Writable regions for process 264",
+            "MALLOC_TINY            0000000100c00000-0000000100d00000 [ 1024K    64K    64K     0K] rw-/rwx SM=PRV          DefaultMallocZone_0x100b72000",
+            "VM_ALLOCATE            0000000200000000-0000000200004000 [   16K     8K     8K     0K] rwx/rwx SM=PRV          ",
+            "Submap 90000000-9fffffff r--/r--  machine-wide submap",
+            "==== Summary for process 264",
+        ])
+        regions = _macos.parse_vmmap(text)
+        self.assertEqual(len(regions), 5)
+        text_seg, mapped, guard, malloc, jit = regions
+        self.assertEqual((text_seg.kind, text_seg.perms, text_seg.size, text_seg.unbacked), ("image", "r-xp", 0x1000, False))
+        self.assertEqual(text_seg.path, "/Applications/Some App.app/Contents/MacOS/Some App")
+        self.assertEqual((mapped.kind, mapped.perms, mapped.executable), ("mapped", "r--s", False))
+        self.assertEqual(guard.kind, "stack")
+        self.assertEqual((malloc.kind, malloc.writable, malloc.unbacked), ("heap", True, False))
+        self.assertEqual((jit.kind, jit.rwx, jit.unbacked), ("private", True, True))
+        self.assertEqual(_macos.parse_vmmap("no region rows here\n"), [])
+
+    def test_memory_scans_are_paced(self):
+        c = Collector(memscan=False, initial_spread=0.0, memscan_budget=0.01)
+        c.memscan = True
+        now = time.time()
+        for pid in (101, 102, 103):
+            c.known[(pid, 1.0)] = {"create_time": 1.0, "next_mem": now - 1, "mem_stage": 0}
+        seen = []
+
+        def slow_scan(pid, create_time, now=None):
+            seen.append(pid)
+            time.sleep(0.03)
+
+        c.scan_memory = slow_scan
+        c._memory_events(now)
+        self.assertEqual(len(seen), 1)              # the budget ran out after the first scan
+        c._memory_events(now + 0.5)
+        self.assertEqual(len(set(seen)), 2)         # the next poll takes the next due process, not the same one
+
     def test_eslogger_exec_layout(self):
         line = json.dumps({"event": {"exec": {"target": {"audit_token": {"pid": 4242}, "ppid": 1,
                                                           "executable": {"path": "/bin/ls"}}}}})

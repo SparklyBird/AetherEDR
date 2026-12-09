@@ -138,6 +138,7 @@ class Collector:
         memscan_per_poll: int = 25,
         memscan_delays: tuple[float, ...] = (2.0, 30.0),
         memscan_period: float = 300.0,
+        memscan_budget: float | None = None,
         hash_binaries: bool = True,
         include_kernel_threads: bool = False,
         initial_spread: float = 60.0,
@@ -149,6 +150,9 @@ class Collector:
         self.memscan_per_poll = memscan_per_poll
         self.memscan_delays = memscan_delays
         self.memscan_period = memscan_period
+        # seconds of one poll that memory scans may use. Only a platform where a scan costs a subprocess (macOS)
+        # needs it: the rest of the poll and the machine stay calm, and scans that did not fit wait for the next poll
+        self.memscan_budget = memscan_budget if memscan_budget is not None else (0.3 * interval if memory.SLOW_SCAN else None)
         self.hash_binaries = hash_binaries
         self.include_kernel_threads = include_kernel_threads
         self.initial_spread = initial_spread  # spreads first-poll memory scans over N seconds
@@ -316,7 +320,10 @@ class Collector:
             key=lambda t: t[0],
         )[: self.memscan_per_poll]
         events: list[dict] = []
-        for _, key in due:
+        started = time.monotonic()
+        for n, (_, key) in enumerate(due):
+            if n and self.memscan_budget and time.monotonic() - started > self.memscan_budget:
+                break
             rec = self.known[key]
             ev = self.scan_memory(key[0], rec["create_time"], now)
             self._schedule_next_mem(rec, now)

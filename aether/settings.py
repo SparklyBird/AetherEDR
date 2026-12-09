@@ -118,7 +118,7 @@ AETHER = {
     "COLLECT_INTERVAL": float(os.environ.get("AETHER_INTERVAL", "5")),
     "STATS_INTERVAL": 30.0,            # per-process stats sampling for the baseline
     "MEMSCAN_DELAYS": (2.0, 30.0),     # rescans after first sight, then periodic
-    "MEMSCAN_PERIOD": 300.0,
+    "MEMSCAN_PERIOD": 900.0 if sys.platform == "darwin" else 300.0,   # macOS lists each map through a subprocess
     "MEMSCAN_PER_POLL": 25,
     "ALERT_THRESHOLD": int(os.environ.get("AETHER_ALERT_THRESHOLD", "40")),
     "REVERSE_DNS": os.environ.get("AETHER_REVERSE_DNS") == "1",  # emits DNS queries
