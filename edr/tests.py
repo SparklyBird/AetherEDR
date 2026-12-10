@@ -723,6 +723,21 @@ class ProcessEventTests(unittest.TestCase):
         self.assertEqual(starts[pid]["ts"], 55.0)
         self.assertTrue(any(e["type"] == "process_exit" and e["pid"] == pid for e in batch["events"]))
 
+    def test_sockets_fall_back_to_the_per_process_call(self):
+        # Without root, macOS refuses the system-wide socket list. The per-process list comes back without a pid.
+        import collections
+        import os
+        import psutil
+        import socket
+        pconn = collections.namedtuple("pconn", "fd family type laddr raddr status")
+        sock = pconn(-1, socket.AF_INET, socket.SOCK_STREAM, ("127.0.0.1", 50000), ("93.184.216.34", 443), "ESTABLISHED")
+        me = psutil.Process()
+        c = self.collector()
+        with mock.patch("psutil.net_connections", side_effect=psutil.AccessDenied(0)), \
+                mock.patch.object(psutil.Process, "net_connections", return_value=[sock]):
+            events = c._connections({(me.pid, me.create_time()): me}, 100.0)
+        self.assertEqual([(e["pid"], e["rport"]) for e in events], [(os.getpid(), 443)])
+
     def test_kernel_threads_and_pid_zero_from_the_source_are_ignored(self):
         c = self.collector()
         c._first_poll = False

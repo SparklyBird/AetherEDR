@@ -24,7 +24,7 @@ import sys
 import time
 import threading
 import uuid
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 import psutil
 
@@ -120,6 +120,16 @@ class _HashCache:
 
 def _ms(ct: float) -> int:
     return int(round(ct * 1000))
+
+
+class _Socket(NamedTuple):
+    """A socket with its owner. psutil.net_connections() returns these. The per-process call (the fallback
+    where listing every socket needs root, as on macOS) returns the same without a pid field to fill in."""
+    pid: int
+    type: int
+    laddr: Any
+    raddr: Any
+    status: str
 
 
 def _endpoint(addr: Any) -> tuple[str, int]:
@@ -244,7 +254,7 @@ class Collector:
             for key, p in current.items():
                 try:
                     for c in p.net_connections(kind="inet"):
-                        conns.append(c._replace(pid=key[0]))
+                        conns.append(_Socket(key[0], c.type, c.laddr, c.raddr, c.status))
                 except (psutil.Error, OSError):
                     continue
         unattributed = 0
