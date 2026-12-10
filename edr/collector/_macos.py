@@ -12,12 +12,16 @@ binaries. Those report as "protected", the same idea as Windows protected proces
 needs Apple's Endpoint Security entitlement, which a standalone tool cannot get.
 
 Fallback: Apple's own `vmmap` tool is allowed to look where Mach says no, so the memory map of a refused
-process is read from its text output (one subprocess per process, niced, one at a time, time limited). That
+process is read from its text output (one subprocess per process, one at a time, time limited). That
 gives RWX and unbacked-executable flags and mapped paths, but never the bytes: no header check, entropy or YARA.
+vmmap pauses its target while it reads (its own message says "resuming target task") and resumes it on exit.
+Hence a stop starts with SIGTERM, which lets vmmap resume the target, and SIGKILL only follows after a grace
+period. For the same reason vmmap is not niced: a starved vmmap would hold its target paused for longer.
 Set AETHER_VMMAP=0 to turn the fallback off.
 """
 from __future__ import annotations
 
+import atexit
 import ctypes
 import os
 import re
@@ -165,11 +169,13 @@ def _mach_regions(pid: int) -> list[Region]:
 VMMAP = "/usr/bin/vmmap"
 VMMAP_ENABLED = os.environ.get("AETHER_VMMAP", "1") != "0"
 VMMAP_TIMEOUT = 20.0
+VMMAP_GRACE = 5.0          # seconds a vmmap that was told to stop gets to put its target back in motion
 REFUSAL_MEMORY = 900.0     # seconds before a refused process is asked again
 # Sealed system volume: SIP keeps injected code out of these, and they are most of the process list
 _PLATFORM_PREFIXES = ("/System/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/", "/bin/", "/sbin/",
                       "/Library/Apple/")
 _vmmap_lock = threading.Lock()
+_running: subprocess.Popen | None = None
 _refused: dict[int, tuple[float, str, str]] = {}
 
 # One region per row, in the layout vmmap has printed for years:
@@ -228,19 +234,49 @@ def _is_platform_binary(pid: int) -> bool:
         return False
 
 
+def _stop(proc: subprocess.Popen) -> None:
+    """Stop a vmmap. It pauses its target while it reads and resumes it when told to terminate ("vmmap:
+    terminated; resuming target task"). SIGKILL cannot be caught and could leave that program frozen, so it only
+    follows after the grace period."""
+    proc.terminate()
+    try:
+        proc.communicate(timeout=VMMAP_GRACE)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+
+
+def _stop_running() -> None:
+    proc = _running
+    if proc is not None and proc.poll() is None:
+        try:
+            _stop(proc)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_stop_running)      # leaving while a vmmap is mid-run must not leave its target paused
+
+
 def _run_vmmap(pid: int) -> tuple[str, str]:
+    global _running
+    # not niced on purpose: a starved vmmap would keep its target paused for longer
     cmd = [VMMAP, "-w", "-interleaved", str(pid)]
-    if os.path.exists("/usr/bin/nice"):
-        cmd = ["/usr/bin/nice", "-n", "10"] + cmd       # the machine's own work comes first
     with _vmmap_lock:
         try:
-            done = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                                  stdin=subprocess.DEVNULL, timeout=VMMAP_TIMEOUT)
-        except subprocess.TimeoutExpired as exc:
-            raise MemoryAccessError(f"vmmap needed more than {VMMAP_TIMEOUT:g}s for pid {pid}") from exc
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                    text=True, errors="replace")
         except OSError as exc:
             raise MemoryAccessError(f"vmmap could not be started ({exc})") from exc
-    return done.stdout, done.stderr
+        _running = proc
+        try:
+            out, err = proc.communicate(timeout=VMMAP_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            _stop(proc)
+            raise MemoryAccessError(f"vmmap needed more than {VMMAP_TIMEOUT:g}s for pid {pid}") from exc
+        finally:
+            _running = None
+    return out, err
 
 
 def _vmmap_regions(pid: int, refusal: MemoryAccessError) -> list[Region]:
