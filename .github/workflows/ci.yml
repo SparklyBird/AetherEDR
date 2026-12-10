@@ -14,6 +14,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.13"]
+        include:
+          - os: macos-latest
+            python: "3.13"
+    # The macOS job was written without a Mac at hand. It reports, but does not turn the badge red, until it
+    # has gone green once. Delete this line then.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,7 +41,15 @@ jobs:
       # process start notifications. On the Windows runner this exercises VirtualQueryEx,
       # the protected-process query and the WMI watcher.
       - name: Self-test on this OS
+        if: runner.os != 'macOS'
         run: python -m edr.selftest
+        env:
+          AETHER_DATA_DIR: ${{ runner.temp }}/aether-data
+      # macOS refuses task_for_pid even for root, so this exercises the vmmap fallback the way a real Mac does.
+      # Process start notifications skip here: eslogger needs Full Disk Access, which a runner does not grant.
+      - name: Self-test on macOS (as root)
+        if: runner.os == 'macOS'
+        run: sudo -E env "PATH=$PATH" python -m edr.selftest
         env:
           AETHER_DATA_DIR: ${{ runner.temp }}/aether-data
 
