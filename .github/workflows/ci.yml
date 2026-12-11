@@ -50,7 +50,7 @@ jobs:
         env:
           AETHER_DATA_DIR: ${{ runner.temp }}/aether-data
       # macOS refuses task_for_pid even for root, so this exercises the vmmap fallback the way a real Mac does.
-      # Process start notifications skip here: eslogger needs Full Disk Access, which a runner does not grant.
+      # eslogger starts on the runner too, so process start notifications are checked as well.
       - name: Self-test on macOS (as root)
         if: runner.os == 'macOS'
         run: sudo -E env "PATH=$PATH" python -m edr.selftest

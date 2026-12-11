@@ -201,16 +201,25 @@ def _events_check(check) -> None:
         if not col.events.active:
             check("Short-lived process notifications", None, f"polling only: {col.events.error or 'source did not start'}")
             return
-        child = subprocess.Popen([sys.executable, "-c", "pass"])
-        child.wait()
+        # eslogger drops every process in its own process group, which a plain child of this script shares, so the
+        # test process gets a session of its own (ignored on Windows). eslogger can also still be subscribing when it
+        # first looks active, so start another one each second until one is announced.
+        started: set[int] = set()
         found = False
-        deadline = time.time() + 6
+        next_start = 0.0
+        deadline = time.time() + 10
         while time.time() < deadline and not found:
-            found = any(h["info"]["pid"] == child.pid for h in list(col.events.pending))
+            if time.time() >= next_start:
+                child = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+                child.wait()
+                started.add(child.pid)
+                next_start = time.time() + 1
+            found = any(h["info"]["pid"] in started for h in list(col.events.pending))
             time.sleep(0.1)
         check("Short-lived process notifications", found,
               f"{col.events.kind}: a process that lived about 50 ms was announced" if found
-              else f"{col.events.kind} source is running but did not announce a test process")
+              else f"{col.events.kind} source did not announce a test process "
+                   f"({col.events.error or f'{col.events.seen} other process(es) announced'})")
     finally:
         col.stop_events()
 
