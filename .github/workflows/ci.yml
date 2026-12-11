@@ -21,9 +21,6 @@ jobs:
         include:
           - os: macos-latest
             python: "3.13"
-    # The macOS job was written without a Mac at hand. It reports, but does not turn the badge red, until it
-    # has gone green once. Delete this line then.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
